@@ -138,6 +138,8 @@ def build_launch_command(
             cmd += ["--max-context", str(context_length)]
         if model.revision:
             cmd += ["--revision", model.revision]
+        if model.sampling_override:
+            cmd += ["--sampling-defaults", json.dumps(model.sampling_override)]
         return cmd
     if cfg.backend == "metal":
         # vLLM's own OpenAI server, run from the external vllm-metal venv (separate 3.12
