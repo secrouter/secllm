@@ -7,7 +7,7 @@ import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
 
-BACKENDS = {"vllm", "mock", "mlx", "metal"}
+BACKENDS = {"vllm", "mock", "mlx", "metal", "llamacpp"}
 
 
 def _env(name: str, default: str) -> str:
@@ -49,7 +49,7 @@ class Config:
     api_token: str  # bearer token required on /v1/* when non-empty; "" = open (default)
     data_dir: Path
     catalog_path: str  # path to a models.json, or "" for the built-in catalog
-    backend: str  # "vllm" | "mock" | "mlx" | "metal"
+    backend: str  # "vllm" | "mock" | "mlx" | "metal" | "llamacpp" (a catalog entry may override it)
     worker_host: str
     worker_port_base: int
     # Fixed cap on concurrently loaded models. 0 (the default) = no fixed cap: models coexist,
@@ -82,6 +82,11 @@ class Config:
     # two co-resident models then OOM/swap the machine. Prefer per-model ``vram_fraction`` (a 3B
     # needs far less than a 26B); this 0.4 default just keeps an unsized model from over-reserving.
     metal_mem_util: float = 0.4
+    # llama.cpp backend (SECLLM_BACKEND=llamacpp, or a catalog entry's own "backend"): the
+    # llama-server binary to run (a bare name is looked up on PATH) and extra args appended to
+    # every llama-server invocation. Serves the GGUF file named by the entry's gguf_model/gguf_file.
+    llamacpp_server: str = "llama-server"
+    llamacpp_args: list[str] = field(default_factory=list)
 
     @staticmethod
     def from_env() -> "Config":
@@ -118,4 +123,6 @@ class Config:
             metal_venv=_env("SECLLM_METAL_VENV", "~/.venv-vllm-metal"),
             metal_max_model_len=_int("SECLLM_METAL_MAX_MODEL_LEN", 8192),
             metal_mem_util=_float("SECLLM_METAL_MEM_UTIL", 0.4),
+            llamacpp_server=_env("SECLLM_LLAMACPP_SERVER", "llama-server").strip() or "llama-server",
+            llamacpp_args=[s for s in _env("SECLLM_LLAMACPP_ARGS", "").split() if s],
         )

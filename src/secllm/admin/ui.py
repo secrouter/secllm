@@ -177,10 +177,18 @@ CONSOLE_HTML = r"""<!doctype html>
           <span class="meta">tool_call_parser<br><input class="ctx" style="width:150px" id="cf-tool_call_parser"></span>
         </div>
         <div class="row" style="margin-top:6px">
+          <span class="meta">backend <span title="Serves this model with another backend than SECLLM_BACKEND — e.g. llamacpp for an architecture only llama.cpp supports yet. Blank = the instance's backend.">(?)</span><br><input class="ctx" style="width:110px" id="cf-backend" placeholder="blank = default"></span>
+          <span class="meta">gguf_model<br><input class="ctx" style="width:220px" id="cf-gguf_model" placeholder="llamacpp: GGUF repo"></span>
+          <span class="meta">gguf_file<br><input class="ctx" style="width:220px" id="cf-gguf_file" placeholder="llamacpp: file.gguf"></span>
+        </div>
+        <div class="row" style="margin-top:6px">
           <span class="meta" style="flex:1">description<br><input class="ctx" style="width:100%" id="cf-description"></span>
         </div>
         <div class="row" style="margin-top:6px">
           <span class="meta" style="flex:1">vllm_args (JSON array)<br><input class="ctx" style="width:100%" id="cf-vllm_args" placeholder='["--max-model-len","32768"]'></span>
+        </div>
+        <div class="row" style="margin-top:6px">
+          <span class="meta" style="flex:1">llamacpp_args (JSON array)<br><input class="ctx" style="width:100%" id="cf-llamacpp_args" placeholder='["--ubatch-size","128"]'></span>
         </div>
         <div class="row" style="margin-top:6px">
           <span class="meta" style="flex:1">sampling_override (JSON object)<br><input class="ctx" style="width:100%" id="cf-sampling_override" placeholder='{"temperature":0.0}'></span>
@@ -315,7 +323,8 @@ window.act=act;
 let catalogBuiltIn=false;
 function catalogFormReset(){
   ["id","name","description","hf_model","origin","size_class","context_length",
-   "vram_fraction","mlx_model","tool_call_parser","revision","vllm_args","sampling_override"]
+   "vram_fraction","mlx_model","tool_call_parser","revision","vllm_args","sampling_override",
+   "backend","gguf_model","gguf_file","llamacpp_args"]
     .forEach(k=>{const el=$("cf-"+k);if(el)el.value="";});
   $("cf-id").disabled=false;
   $("catalogFormErr").textContent="";
@@ -337,7 +346,7 @@ async function refreshCatalog(){
         :`<span class="badge" title="floats to the repo's default branch">unpinned</span>`;
       return `<div class="model"><div>
         <h3>${esc(m.name)} ${rev}</h3>
-        <div class="meta"><code>${esc(m.id)}</code> · ${esc(m.hf_model)}${m.mlx_model?" · mlx: "+esc(m.mlx_model):""}</div>
+        <div class="meta"><code>${esc(m.id)}</code> · ${esc(m.hf_model)}${m.mlx_model?" · mlx: "+esc(m.mlx_model):""}${m.backend?" · backend: "+esc(m.backend):""}${m.gguf_file?" · gguf: "+esc(m.gguf_model)+"/"+esc(m.gguf_file):""}</div>
         <div class="meta">vram: ${m.vram_fraction||"unset"} · context: ${m.context_length||"unset"} · tools: ${esc(m.tool_call_parser||"off")}</div>
       </div><div class="actions">
         <button class="ghost" ${catalogBuiltIn?"disabled":""} onclick="catalogEdit('${esc(m.id)}')">Edit</button>
@@ -357,7 +366,9 @@ function catalogEdit(id){
     $("cf-vram_fraction").value=m.vram_fraction||"";$("cf-context_length").value=m.context_length||"";
     $("cf-origin").value=m.origin||"";$("cf-size_class").value=m.size_class||"";
     $("cf-tool_call_parser").value=m.tool_call_parser||"";$("cf-description").value=m.description||"";
+    $("cf-backend").value=m.backend||"";$("cf-gguf_model").value=m.gguf_model||"";$("cf-gguf_file").value=m.gguf_file||"";
     $("cf-vllm_args").value=(m.vllm_args&&m.vllm_args.length)?JSON.stringify(m.vllm_args):"";
+    $("cf-llamacpp_args").value=(m.llamacpp_args&&m.llamacpp_args.length)?JSON.stringify(m.llamacpp_args):"";
     $("cf-sampling_override").value=(m.sampling_override&&Object.keys(m.sampling_override).length)?JSON.stringify(m.sampling_override):"";
   }
   $("catalogFormWrap").style.display="";
@@ -372,10 +383,13 @@ async function catalogSubmit(ev){
     size_class:$("cf-size_class").value.trim()||"medium",
     mlx_model:$("cf-mlx_model").value.trim(), tool_call_parser:$("cf-tool_call_parser").value.trim()};
   const rev=$("cf-revision").value.trim(); if(rev)body.revision=rev;
+  for(const k of ["backend","gguf_model","gguf_file"]){const v=$("cf-"+k).value.trim(); if(v)body[k]=v;}
   const ctxLen=$("cf-context_length").value.trim(); if(ctxLen)body.context_length=parseInt(ctxLen,10);
   const vram=$("cf-vram_fraction").value.trim(); if(vram)body.vram_fraction=parseFloat(vram);
   const vargs=$("cf-vllm_args").value.trim();
   if(vargs){try{body.vllm_args=JSON.parse(vargs);}catch(e){errEl.textContent="vllm_args must be valid JSON";return;}}
+  const largs=$("cf-llamacpp_args").value.trim();
+  if(largs){try{body.llamacpp_args=JSON.parse(largs);}catch(e){errEl.textContent="llamacpp_args must be valid JSON";return;}}
   const sov=$("cf-sampling_override").value.trim();
   if(sov){try{body.sampling_override=JSON.parse(sov);}catch(e){errEl.textContent="sampling_override must be valid JSON";return;}}
   try{

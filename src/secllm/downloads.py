@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import threading
 import time
+from fnmatch import fnmatch
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,7 +25,8 @@ from huggingface_hub.constants import HF_HUB_CACHE
 _ESSENTIAL_PATTERNS = ["*.json", "*.safetensors", "*.bin", "*.model", "tokenizer*"]
 
 
-def is_cached(repo_id: str, revision: str | None = None) -> bool:
+def is_cached(repo_id: str, revision: str | None = None,
+              patterns: list[str] | None = None) -> bool:
     """Whether ``repo_id``'s essential files are already present in the local HF cache —
     checked WITHOUT any network access (``local_files_only=True``), so this is cheap enough to
     call on every ``GET /admin/api/models``.
@@ -33,23 +35,28 @@ def is_cached(repo_id: str, revision: str | None = None) -> bool:
     local cache the exact same way it resolves it for a real download, so a model cached at a
     DIFFERENT commit than the one now pinned correctly reads as not-cached (forcing a fresh
     pinned-weights fetch) rather than a stale false positive. ``None`` (the default — no pin)
-    is identical to the pre-revision behavior: resolves the repo's default branch."""
+    is identical to the pre-revision behavior: resolves the repo's default branch.
+
+    ``patterns`` narrows the check to the files a backend actually needs (the one GGUF file of a
+    multi-quant GGUF repo, see ``Model.download_patterns``); ``None`` checks the essentials."""
     try:
         snapshot_download(repo_id, revision=revision, local_files_only=True,
-                           allow_patterns=_ESSENTIAL_PATTERNS)
+                           allow_patterns=patterns or _ESSENTIAL_PATTERNS)
         return True
     except Exception:  # noqa: BLE001 — any failure (not cached, incomplete, bad repo) means no
         return False
 
 
-def _repo_total_bytes(repo_id: str, revision: str | None = None) -> int:
+def _repo_total_bytes(repo_id: str, revision: str | None = None,
+                      patterns: list[str] | None = None) -> int:
     """Total on-Hub size (bytes) of ``repo_id``'s files at ``revision``, for a download progress
     denominator. Best-effort: any failure (offline, gated repo, transient error) returns 0,
     which the progress view reads as "total unknown" (percent ``None``) — never a download
-    failure."""
+    failure. ``patterns`` limits the total to the files the download fetches."""
     try:
         info = HfApi().model_info(repo_id, revision=revision, files_metadata=True)
-        return sum(int(s.size or 0) for s in (info.siblings or []))
+        return sum(int(s.size or 0) for s in (info.siblings or [])
+                   if patterns is None or any(fnmatch(s.rfilename, p) for p in patterns))
     except Exception:  # noqa: BLE001 — progress is decorative; never let it break a download
         return 0
 
@@ -183,6 +190,7 @@ class Downloads:
         self, model_id: str, repo_id: str,
         on_done: Callable[[str, bool, str, str], None] | None = None,
         revision: str | None = None,
+        patterns: list[str] | None = None,
     ) -> DownloadState:
         """Kick off a download for ``model_id`` (backed by ``repo_id``, optionally pinned to
         ``revision`` — a commit hash or tag; ``None`` floats to the repo's default branch,
@@ -198,7 +206,11 @@ class Downloads:
         auditing is. ``resolved_revision`` is ``""`` on failure or if resolution itself failed.
         Not called at all when ``start`` short-circuits because a download was already in
         flight (the original caller's ``on_done`` — if any — still fires when that one
-        finishes)."""
+        finishes).
+
+        ``patterns`` (``Model.download_patterns``) fetches only the matching files — the one GGUF
+        file the llamacpp backend serves, not every quantization in its repo. ``None`` fetches the
+        whole repo, as before."""
         with self._lock:
             existing = self._states.get(model_id)
             if existing and existing.status == "downloading":
@@ -210,14 +222,14 @@ class Downloads:
             # Best-effort progress denominator, on its OWN daemon thread so a slow/hanging HF
             # metadata call can never delay the download's status transitions below (and, being
             # a daemon, never blocks shutdown). 0 on failure → percent just stays unknown.
-            total = _repo_total_bytes(repo_id, revision)
+            total = _repo_total_bytes(repo_id, revision, patterns)
             if total:
                 with self._lock:
                     state.total_bytes = total
 
         def _run() -> None:
             try:
-                local_path = snapshot_download(repo_id, revision=revision)
+                local_path = snapshot_download(repo_id, revision=revision, allow_patterns=patterns)
                 resolved = _resolve_commit_hash(local_path)
                 with self._lock:
                     state.status = "complete"

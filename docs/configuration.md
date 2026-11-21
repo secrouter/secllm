@@ -19,7 +19,7 @@ plane itself — only the model **catalog** (`models.json`, see the README) is a
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SECLLM_BACKEND` | `vllm` | `vllm` (GPU/CUDA) · `mock` (dev/CI, no GPU) · `mlx` (Apple Silicon, native) · `metal` (Apple Silicon, vLLM-Metal) |
+| `SECLLM_BACKEND` | `vllm` | `vllm` (GPU/CUDA) · `mock` (dev/CI, no GPU) · `mlx` (Apple Silicon, native) · `metal` (Apple Silicon, vLLM-Metal) · `llamacpp` (llama.cpp's `llama-server`, GGUF weights). A catalog entry's own `backend` overrides it for that model |
 | `SECLLM_WORKER_HOST` | `127.0.0.1` | host each spawned model worker binds to |
 | `SECLLM_WORKER_PORT_BASE` | `12000` | first port handed to spawned workers (increments per worker); give each co-located instance its own base |
 | `SECLLM_VLLM_ARGS` | — | extra space-separated CLI args appended verbatim to every `vllm serve` invocation |
@@ -41,6 +41,55 @@ plane itself — only the model **catalog** (`models.json`, see the README) is a
 | `SECLLM_METAL_VENV` | `~/.venv-vllm-metal` | path to the external arm64 Python 3.12 venv with vLLM + the vllm-metal plugin installed (run from its own `bin/vllm`, since it can't share SecLLM's interpreter) |
 | `SECLLM_METAL_MAX_MODEL_LEN` | `8192` | default `--max-model-len` for metal workers, bounding KV-cache size |
 | `SECLLM_METAL_MEM_UTIL` | `0.4` | fallback fraction of unified memory a metal worker reserves when its catalog entry sets no `vram_fraction` |
+
+## llama.cpp backend (`SECLLM_BACKEND=llamacpp`, or a catalog entry's `"backend": "llamacpp"`)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SECLLM_LLAMACPP_SERVER` | `llama-server` | the `llama-server` binary to run; a bare name is looked up on `PATH` |
+| `SECLLM_LLAMACPP_ARGS` | — | extra space-separated args appended to every `llama-server` invocation |
+
+Use it for a model whose architecture the other backends don't support yet. The entry names its
+weights with `gguf_model` (the Hugging Face repo) and `gguf_file` (the one `.gguf` in it to
+serve), pinned by `revision` like any other entry. Downloads, the cache check and the progress
+total cover only that file, never the other quantizations in the repo. Each worker runs:
+
+```
+llama-server -m <cached gguf_file> --alias <id> --ctx-size <context> --parallel 1
+  --n-gpu-layers 999 --n-predict 32768 --jinja --reasoning-format deepseek --no-webui --no-slots
+```
+
+- **Context:** a per-load override, else the entry's `vllm_args` `--max-model-len`, else 8192.
+  `--parallel 1` gives one sequence the whole window. Concurrent requests queue, as on `mlx`.
+- **Tool calls and reasoning:** these come from llama.cpp's chat-template parsers (`--jinja`),
+  so `tool_call_parser` isn't used. Thoughts are returned in `reasoning_content`, as on `mlx`.
+- **Output cap:** `--n-predict 32768` is the default output cap (llama-server's own is
+  unlimited). A request's `max_tokens` or `max_completion_tokens` sets its own.
+- **Sampling:** `sampling_override` maps to `--temp`, `--top-p`, `--top-k`, `--min-p`,
+  `--repeat-penalty`, `--presence-penalty` and `--frequency-penalty`. Other keys are logged and
+  ignored.
+- **Locked down:** the built-in web UI and the slots endpoint (which shows prompt text) are off.
+  llama-server's built-in tools and agent proxy stay at their default, off.
+- **Per-model args:** an entry's `llamacpp_args` (a list of strings) is added after these, and
+  `SECLLM_LLAMACPP_ARGS` after that.
+
+**Size the compute buffer, not just the KV cache.** Besides weights and KV cache, llama-server
+reserves a compute buffer that for some architectures grows with context × `--ubatch-size`. For
+Inkling 2 Mini at 262k context it is about 26 GB at the default ubatch of 512 and about 6.5 GB at
+128, which costs about 12% in prompt speed. Set it per model, e.g.
+`"llamacpp_args": ["--ubatch-size", "128"]`.
+
+When the total exceeds Metal's working-set limit, llama-server logs `Insufficient Memory` during
+warmup but still reports healthy, and requests then fail. After loading a new model, check its
+worker log (`<data_dir>/logs/<id>.log`) for that line.
+
+The worker resolves the file in the Hugging Face cache, downloading it first when it isn't
+there. Fetch a large file ahead of time with the console's **Download** button, because a worker
+has `SECLLM_STARTUP_GRACE` to become healthy.
+
+A model architecture is only as new as the `llama-server` build. Build llama.cpp from a pinned
+release tag (`cmake -B build && cmake --build build --target llama-server`) and point
+`SECLLM_LLAMACPP_SERVER` at it.
 
 ## Health & reload
 
@@ -85,7 +134,8 @@ credential, regardless of SSO configuration.
 
 `SECLLM_CATALOG` points at a `models.json` (see `models.example.json`); each entry can set
 its own `vram_fraction`, `context_length`, `mlx_model` (MLX-format repo id), `vllm_args`,
-tool-call parser, and `revision` — see the README's catalog table and `src/secllm/catalog.py`
+tool-call parser, `revision`, `backend` (overriding `SECLLM_BACKEND` for that model), and
+`gguf_model`/`gguf_file` for the llamacpp backend — see the README's catalog table and `src/secllm/catalog.py`
 for the full schema (`validate()` is the single source of truth for what's required/allowed;
 unknown keys are rejected fail-loud).
 
@@ -96,7 +146,8 @@ repo's default branch currently points at". Omitted (the default) floats, exactl
 this field existed. Threaded through the download (`snapshot_download(..., revision=...)`,
 with the *resolved* commit hash recorded in the `model.download` audit event even for a
 floating tag), the local cache check, and the backend launch command (`vllm serve --revision`
-for the `vllm`/`metal` backends; the `mlx` backend's own `--revision` CLI flag). The `mock`
+for the `vllm`/`metal` backends; the `mlx` backend's own `--revision` CLI flag; the GGUF file
+the `llamacpp` backend resolves). The `mock`
 backend can't pin anything (no real download happens) and logs a warning if asked to.
 
 **Hot-reload and CRUD.** `POST /admin/api/catalog/reload` re-reads `SECLLM_CATALOG` (or the

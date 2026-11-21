@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+### Serving & models
+- **llama.cpp backend.** `SECLLM_BACKEND=llamacpp` — or `"backend": "llamacpp"` on a single
+  catalog entry — serves a GGUF file with llama.cpp's `llama-server`. It's for architectures
+  that mlx, vLLM-Metal and vLLM don't support yet.
+  - **Weights:** the entry names them with `gguf_model` and `gguf_file`, pinned by `revision`.
+    Downloads and the cache check fetch only that one file, not every quantization in the repo.
+  - **Tool calls and reasoning:** these come from llama.cpp's chat-template parsers, with
+    thoughts in `reasoning_content`.
+  - **Serving defaults:** one slot gets the whole context, with a 32768-token default output
+    cap. The web UI and the slots endpoint are off.
+  - **Setup:** `SECLLM_LLAMACPP_SERVER` and `SECLLM_LLAMACPP_ARGS` configure it, and an
+    entry's own `llamacpp_args` adds per-model flags, e.g. a smaller `--ubatch-size` so a long
+    context's compute buffer fits. See [docs/configuration.md](docs/configuration.md).
+- **Per-model backend.** A catalog entry's `backend` overrides `SECLLM_BACKEND` for that model,
+  so one instance can serve some models through mlx and others through llama.cpp.
+
 ### Compliance
 - **Admin-plane audit log.** Every admin-plane mutation (`model.load`, `model.unload`,
   `model.reload`, `model.download` started/completed/failed) and every rejected admin
