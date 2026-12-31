@@ -132,6 +132,46 @@ def test_verify_id_token_nonce(auth):
         auth._verify_id_token(tok, "N2")  # nonce mismatch
 
 
+def test_idp_requests_send_secllms_own_user_agent(auth, monkeypatch):
+    # Cloudflare answers Python's default "Python-urllib/3.x" with 403.
+    seen = {}
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return b'{"jwks_uri": "https://secsso.test/jwks"}'
+
+    def fake_urlopen(req, timeout=None):
+        seen["ua"] = req.get_header("User-agent")
+        return _Resp()
+
+    monkeypatch.setattr(auth.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(auth, "_discovery", None)
+    assert auth._discover()["jwks_uri"] == "https://secsso.test/jwks"
+    assert seen["ua"] == auth.USER_AGENT and seen["ua"].startswith("SecLLM/")
+
+
+def test_opaque_bearer_is_never_sent_to_the_idp(auth, monkeypatch):
+    monkeypatch.setattr(auth, "verify_bearer", lambda t: pytest.fail("opaque token verified"))
+    assert auth._resolve_sync("static-admin-token-no-dots", None) is None
+    assert auth._resolve_sync("a..b", None) is None
+
+
+def test_unreachable_idp_resolves_to_anonymous_instead_of_failing(auth, monkeypatch):
+    import urllib.error
+
+    def down(_token):
+        raise urllib.error.HTTPError("https://secsso.test/.well-known", 403, "Forbidden", {}, None)
+
+    monkeypatch.setattr(auth, "verify_bearer", down)
+    assert auth._resolve_sync("aaa.bbb.ccc", None) is None
+
+
 def test_status_shape(auth):
     s = auth.status()
     assert s["auth_enabled"] and s["sso_login"] and s["bearer"]

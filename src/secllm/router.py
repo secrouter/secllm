@@ -80,14 +80,17 @@ def build_router(ctx: Context) -> APIRouter:
         guessed, since clients size their token budgets off it."""
         if worker_context:
             return worker_context
-        from .backends import _catalog_max_model_len
+        from .backends import LLAMACPP_DEFAULT_CONTEXT, _catalog_max_model_len
 
         model = ctx.catalog.get(model_id)
         catalog_len = _catalog_max_model_len(model) if model else None
         if catalog_len:
             return catalog_len
-        if ctx.config.backend == "metal":
+        backend = model.effective_backend(ctx.config.backend) if model else ctx.config.backend
+        if backend == "metal":
             return ctx.config.metal_max_model_len
+        if backend == "llamacpp":
+            return LLAMACPP_DEFAULT_CONTEXT
         return None
 
     @router.get("/v1/models")

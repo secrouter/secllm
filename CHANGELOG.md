@@ -2,6 +2,36 @@
 
 ## [Unreleased]
 
+### Serving & models
+- **llama.cpp backend.** `SECLLM_BACKEND=llamacpp` — or `"backend": "llamacpp"` on a single
+  catalog entry — serves a GGUF file with llama.cpp's `llama-server`. It's for architectures
+  that mlx, vLLM-Metal and vLLM don't support yet.
+  - **Weights:** the entry names them with `gguf_model` and `gguf_file`, pinned by `revision`.
+    Downloads and the cache check fetch only that one file, not every quantization in the repo.
+  - **Tool calls and reasoning:** these come from llama.cpp's chat-template parsers, with
+    thoughts in `reasoning_content`.
+  - **Serving defaults:** one slot gets the whole context, with a 32768-token default output
+    cap. The web UI and the slots endpoint are off.
+  - **Setup:** `SECLLM_LLAMACPP_SERVER` and `SECLLM_LLAMACPP_ARGS` configure it, and an
+    entry's own `llamacpp_args` adds per-model flags, e.g. a smaller `--ubatch-size` so a long
+    context's compute buffer fits. See [docs/configuration.md](docs/configuration.md).
+- **Per-model backend.** A catalog entry's `backend` overrides `SECLLM_BACKEND` for that model,
+  so one instance can serve some models through mlx and others through llama.cpp.
+- **Reasoning budget on mlx.** A thinking model's reply may now spend at most 8192 reasoning
+  tokens. The server then adds a short "answer now" note, closes the thinking block, and the model
+  goes on to its answer or tool call. Previously Flint could reason until its output cap (65,536
+  tokens) with no answer. An entry's `reasoning_budget` sets the limit (`-1` = unlimited).
+  Responses report `completion_tokens_details.reasoning_tokens`. On llama.cpp, use
+  `--reasoning-budget` in `llamacpp_args`. See [docs/configuration.md](docs/configuration.md).
+
+### Fixes
+- **Bearer requests no longer fail when the IdP is unreachable.** Cloudflare in front of SecSSO
+  answers Python's default user agent with 403. Because every bearer was checked against SSO
+  first, every request carrying one, the admin API included, failed with a 500. SecLLM now:
+  - sends its own `User-Agent` to the IdP (discovery, JWKS, code exchange);
+  - verifies only JWT-shaped bearers, so the static admin token and API keys never reach the IdP;
+  - treats an IdP it can't reach as "not signed in" (logged), so the admin token still works.
+
 ### Compliance
 - **Admin-plane audit log.** Every admin-plane mutation (`model.load`, `model.unload`,
   `model.reload`, `model.download` started/completed/failed) and every rejected admin

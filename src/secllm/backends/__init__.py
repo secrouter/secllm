@@ -9,6 +9,8 @@ endpoint, so the supervisor, health monitor, and router treat them identically:
 * ``metal`` — vLLM's OWN OpenAI server (``vllm serve``) run from a separate Apple-Silicon venv
   with the vllm-metal plugin (``SECLLM_METAL_VENV``). Full vLLM engine on Metal — supports model
   architectures mlx-lm lacks (e.g. Gemma-4 unified). Loads the same MLX-format quants as ``mlx``.
+* ``llamacpp`` — llama.cpp's ``llama-server`` on a GGUF file (:mod:`secllm.backends.llamacpp_launch`);
+  for architectures the others don't support yet. A catalog entry can pick it with ``"backend"``.
 * ``mock``  — a tiny stdlib server (:mod:`secllm.backends.mock_server`) for GPU-free dev/test.
 """
 
@@ -98,6 +100,70 @@ def _sampling_args(model: Model) -> list[str]:
     return ["--override-generation-config", json.dumps(model.sampling_override)]
 
 
+# llama-server's context window when neither a per-load override nor the catalog's own
+# --max-model-len sets one — bounded for the same reason as the metal default (the KV cache).
+LLAMACPP_DEFAULT_CONTEXT = 8192
+# llama-server's own default output cap is unlimited (-1), so a reasoning model stuck in a loop
+# would generate until the context fills. Same server-side default as the mlx backend; a request's
+# max_tokens / max_completion_tokens still sets its own.
+LLAMACPP_DEFAULT_MAX_TOKENS = 32768
+# sampling_override keys → llama-server flags (these set its defaults; a request's own sampling
+# params still win, as with vLLM's --override-generation-config).
+_LLAMACPP_SAMPLING_FLAGS = {
+    "temperature": "--temp",
+    "top_p": "--top-p",
+    "top_k": "--top-k",
+    "min_p": "--min-p",
+    "repetition_penalty": "--repeat-penalty",
+    "presence_penalty": "--presence-penalty",
+    "frequency_penalty": "--frequency-penalty",
+}
+
+
+def _llamacpp_sampling_args(model: Model) -> list[str]:
+    args: list[str] = []
+    for key, value in model.sampling_override.items():
+        flag = _LLAMACPP_SAMPLING_FLAGS.get(key)
+        if flag is None:
+            _log.warning("llamacpp: sampling_override key %r on model %r has no llama-server "
+                         "flag and is ignored", key, model.id)
+            continue
+        args += [flag, str(value)]
+    return args
+
+
+def _llamacpp_command(
+    cfg: Config, model: Model, port: int, context_length: int | None,
+) -> list[str]:
+    """llama.cpp's ``llama-server`` serving the catalog entry's GGUF file, started through
+    :mod:`secllm.backends.llamacpp_launch` (which resolves the pinned file in the HF cache, then
+    execs the server). Tool calling and the reasoning split come from llama.cpp's own chat-template
+    parsers (``--jinja``; thoughts go to ``reasoning_content``, like the mlx backend), so
+    ``tool_call_parser`` isn't used here.
+
+    ``--parallel 1`` gives the one sequence the whole context window (llama-server's auto mode
+    would split it across slots, so a 256k agent session couldn't use 256k); requests queue, as
+    on the mlx backend. The built-in web UI and the slots endpoint (which shows prompt text) are
+    turned off, since nothing should talk to a worker except SecLLM's router."""
+    ctx_len = context_length or _catalog_max_model_len(model) or LLAMACPP_DEFAULT_CONTEXT
+    cmd = [
+        sys.executable, "-m", "secllm.backends.llamacpp_launch",
+        "--repo", model.repo_id("llamacpp"), "--file", model.gguf_file,
+    ]
+    if model.revision:
+        cmd += ["--revision", model.revision]
+    cmd += [
+        "--server", cfg.llamacpp_server, "--",
+        "--host", cfg.worker_host, "--port", str(port), "--alias", model.id,
+        "--ctx-size", str(ctx_len), "--parallel", "1", "--n-gpu-layers", "999",
+        "--n-predict", str(LLAMACPP_DEFAULT_MAX_TOKENS),
+        "--jinja", "--reasoning-format", "deepseek",
+        "--no-webui", "--no-slots",
+    ]
+    return (cmd + _llamacpp_sampling_args(model) + list(model.llamacpp_args)
+            + list(cfg.llamacpp_args))
+
+
 def build_launch_command(
     cfg: Config, model: Model, port: int, context_length: int | None = None,
     memory_fraction: float | None = None,
@@ -121,14 +187,20 @@ def build_launch_command(
     loads (vLLM's own ``--revision``, honored by both the ``vllm`` and ``metal`` paths since
     both run ``vllm serve``; the ``mlx`` backend's own ``--revision`` — see
     :mod:`secllm.backends.mlx_server`). The ``mock`` backend can't pin anything (no real
-    download happens) — see :func:`_warn_if_backend_cannot_pin`."""
-    if cfg.backend == "mock":
-        _warn_if_backend_cannot_pin(cfg.backend, model)
+    download happens) — see :func:`_warn_if_backend_cannot_pin`.
+
+    The backend is the model's own (``Model.backend``) when its catalog entry sets one, else
+    ``cfg.backend`` — so one instance can serve models through different backends."""
+    backend = model.effective_backend(cfg.backend)
+    if backend == "llamacpp":
+        return _llamacpp_command(cfg, model, port, context_length)
+    if backend == "mock":
+        _warn_if_backend_cannot_pin(backend, model)
         return [
             sys.executable, "-m", "secllm.backends.mock_server",
             "--host", cfg.worker_host, "--port", str(port), "--model", model.id,
         ]
-    if cfg.backend == "mlx":
+    if backend == "mlx":
         cmd = [
             sys.executable, "-m", "secllm.backends.mlx_server",
             "--host", cfg.worker_host, "--port", str(port), "--model", model.id,
@@ -138,8 +210,12 @@ def build_launch_command(
             cmd += ["--max-context", str(context_length)]
         if model.revision:
             cmd += ["--revision", model.revision]
+        if model.sampling_override:
+            cmd += ["--sampling-defaults", json.dumps(model.sampling_override)]
+        if model.reasoning_budget is not None:
+            cmd += ["--reasoning-budget", str(model.reasoning_budget)]
         return cmd
-    if cfg.backend == "metal":
+    if backend == "metal":
         # vLLM's own OpenAI server, run from the external vllm-metal venv (separate 3.12
         # interpreter — can't be imported here). Loads the same MLX quant as the mlx backend
         # (repo_id("metal")); --served-model-name exposes the friendly catalog id. --enforce-eager

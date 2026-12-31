@@ -139,7 +139,8 @@ def build_router(ctx: Context) -> APIRouter:
         models = []
         for model in ctx.catalog.models.values():
             worker = ctx.supervisor.get(model.id)
-            repo_id = model.repo_id(ctx.config.backend)
+            backend = model.effective_backend(ctx.config.backend)
+            repo_id = model.repo_id(backend)
             # Live download view: status + error (as before) plus a progress % computed from
             # the cache blobs on disk vs the repo's known total (see downloads.status_view).
             download = ctx.downloads.status_view(model.id, repo_id)
@@ -149,7 +150,7 @@ def build_router(ctx: Context) -> APIRouter:
                 # meaningful for the mock backend (nothing real ever downloads there), but
                 # harmless — it just always reads as not cached. Revision-aware: a model
                 # cached at a different commit than the one now pinned reads as not-cached.
-                "cached": is_cached(repo_id, model.revision),
+                "cached": is_cached(repo_id, model.revision, model.download_patterns(backend)),
                 "download_status": download["status"], "download_error": download["error"],
                 "download_downloaded_bytes": download["downloaded_bytes"],
                 "download_total_bytes": download["total_bytes"],
@@ -194,7 +195,9 @@ def build_router(ctx: Context) -> APIRouter:
         model = ctx.catalog.get(model_id)
         if not model:
             raise HTTPException(status_code=404, detail=f"unknown model {model_id!r}")
-        repo_id = model.repo_id(ctx.config.backend)
+        backend = model.effective_backend(ctx.config.backend)
+        repo_id = model.repo_id(backend)
+        patterns = model.download_patterns(backend)
 
         def _on_done(mid: str, ok: bool, error: str, resolved_revision: str) -> None:
             # Runs on Downloads' background thread, well after this request has returned — no
@@ -210,10 +213,12 @@ def build_router(ctx: Context) -> APIRouter:
                         **({"error": error[:300]} if error else {})},
             )
 
-        state = ctx.downloads.start(model_id, repo_id, revision=model.revision, on_done=_on_done)
+        state = ctx.downloads.start(model_id, repo_id, revision=model.revision, on_done=_on_done,
+                                    patterns=patterns)
         ctx.audit.record(
             "model.download", principal=principal, source_ip=_source_ip(request), target=model_id,
             outcome="ok", detail={"repo_id": repo_id, "phase": "started", "status": state.status,
+                                  **({"files": patterns} if patterns else {}),
                                   **({"revision": model.revision} if model.revision else {})},
         )
         return JSONResponse({"id": model_id, "download_status": state.status})

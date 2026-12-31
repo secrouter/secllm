@@ -106,6 +106,18 @@ def test_validate_sampling_override_must_be_object():
     )
 
 
+def test_validate_reasoning_budget_is_an_int_of_at_least_minus_one(tmp_path):
+    for ok in (8192, 0, -1, None):
+        assert validate({"models": [_entry(reasoning_budget=ok)]}) == []
+    for bad in (-2, 1.5, "8192", True):
+        assert any("reasoning_budget" in e for e in validate({"models": [_entry(reasoning_budget=bad)]}))
+    path = tmp_path / "models.json"
+    path.write_text(json.dumps({"models": [_entry(reasoning_budget=4096), _entry(id="m2")]}))
+    catalog = Catalog.load(str(path))
+    assert catalog.get("m1").reasoning_budget == 4096
+    assert catalog.get("m2").reasoning_budget is None
+
+
 def test_validate_revision_must_be_string_or_null():
     assert validate({"models": [_entry(revision="abc123")]}) == []
     assert validate({"models": [_entry(revision=None)]}) == []

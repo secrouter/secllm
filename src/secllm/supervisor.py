@@ -129,7 +129,7 @@ class Supervisor:
         # its Python resolves its own site-packages, not secllm's (which would shadow/break vLLM).
         if gpus:
             env = {**os.environ, "CUDA_VISIBLE_DEVICES": ",".join(map(str, gpus))}
-        elif self.cfg.backend == "metal":
+        elif model.effective_backend(self.cfg.backend) == "metal":
             env = {k: v for k, v in os.environ.items()
                    if k not in ("VIRTUAL_ENV", "PYTHONPATH", "PYTHONHOME")}
         else:

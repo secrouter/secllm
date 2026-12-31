@@ -36,6 +36,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import os
 import secrets
 import time
@@ -45,8 +46,18 @@ from dataclasses import dataclass, field
 
 import jwt
 
+from secllm import __version__
+
+_log = logging.getLogger("secllm.auth")
+
+# Sent on every request to the IdP. A CDN in front of it may refuse Python's default
+# ("Python-urllib/3.x"): Cloudflare answers it with 403, which broke discovery for every bearer.
+USER_AGENT = f"SecLLM/{__version__} (OIDC client)"
+
 # ── Config (env) ──────────────────────────────────────────────────────────────────────────────
 ISSUER = os.environ.get("SECLLM_OIDC_ISSUER", "").strip().rstrip("/")
+# The IdP's `iss` may keep the trailing slash ISSUER strips (Authentik's does).
+ISSUERS = (ISSUER, ISSUER + "/")
 CLIENT_ID = os.environ.get("SECLLM_OIDC_CLIENT_ID", "").strip()
 # Token audience to require. Defaults to the client id (Authentik mints id_tokens with
 # aud == client_id). Set explicitly only if your access tokens carry a different audience.
@@ -103,7 +114,9 @@ _discovery: dict | None = None
 def _discover() -> dict:
     global _discovery
     if _discovery is None:
-        with urllib.request.urlopen(f"{ISSUER}/.well-known/openid-configuration", timeout=10) as r:
+        req = urllib.request.Request(f"{ISSUER}/.well-known/openid-configuration",
+                                     headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=10) as r:
             _discovery = json.loads(r.read().decode("utf-8"))
     return _discovery
 
@@ -127,7 +140,8 @@ _jwk_client: "jwt.PyJWKClient | None" = None
 def _jwks() -> "jwt.PyJWKClient":
     global _jwk_client
     if _jwk_client is None:
-        _jwk_client = jwt.PyJWKClient(_jwks_url())  # caches keys; refetches only on a kid miss
+        # Caches keys; refetches only on a kid miss.
+        _jwk_client = jwt.PyJWKClient(_jwks_url(), headers={"User-Agent": USER_AGENT})
     return _jwk_client
 
 
@@ -148,7 +162,7 @@ def verify_bearer(token: str) -> Principal:
     """Verify a SecSSO access/id token against the published JWKS: RS256 (never an attacker-
     forgeable alg), issuer, audience, expiry. Raises ``jwt.PyJWTError`` on any failure."""
     key = _jwks().get_signing_key_from_jwt(token).key
-    claims = jwt.decode(token, key, algorithms=["RS256"], issuer=ISSUER, audience=AUDIENCE)
+    claims = jwt.decode(token, key, algorithms=["RS256"], issuer=ISSUERS, audience=AUDIENCE)
     return _principal_from_claims(claims)
 
 
@@ -213,7 +227,8 @@ def _exchange_code(code: str, verifier: str, redirect_uri: str) -> dict:
     }).encode("ascii")
     req = urllib.request.Request(
         _token_url(), data=body,
-        headers={"content-type": "application/x-www-form-urlencoded"}, method="POST")
+        headers={"content-type": "application/x-www-form-urlencoded", "User-Agent": USER_AGENT},
+        method="POST")
     with urllib.request.urlopen(req, timeout=10) as r:
         tok = json.loads(r.read().decode("utf-8"))
     if not isinstance(tok.get("id_token"), str):
@@ -223,7 +238,7 @@ def _exchange_code(code: str, verifier: str, redirect_uri: str) -> dict:
 
 def _verify_id_token(id_token: str, nonce: str) -> Principal:
     key = _jwks().get_signing_key_from_jwt(id_token).key
-    claims = jwt.decode(id_token, key, algorithms=["RS256"], issuer=ISSUER, audience=CLIENT_ID)
+    claims = jwt.decode(id_token, key, algorithms=["RS256"], issuer=ISSUERS, audience=CLIENT_ID)
     if claims.get("nonce") != nonce:
         raise jwt.InvalidTokenError("id_token nonce mismatch")
     return _principal_from_claims(claims)
@@ -244,25 +259,37 @@ def _secure_cookie() -> bool:
 
 
 # ── Principal resolution (bearer OR session) ────────────────────────────────────────────────────
+def _looks_like_jwt(token: str) -> bool:
+    """A JWS compact token is three dot-separated parts. Anything else (the static admin token, an
+    API key) can't be a SecSSO token, so it's never sent to the IdP for verification."""
+    return token.count(".") == 2 and all(token.split("."))
+
+
 def _resolve_sync(bearer: str | None, session: str | None) -> Principal | None:
     if session:
         try:
             return verify_session(session)
         except jwt.PyJWTError:
             pass
-    if bearer and bearer_ready:
+    if bearer and bearer_ready and _looks_like_jwt(bearer):
         try:
             return verify_bearer(bearer)
         except jwt.PyJWTError:
             pass
+        except (OSError, ValueError, KeyError) as exc:
+            # The IdP couldn't be reached or answered badly (discovery or JWKS). Treat the caller
+            # as unauthenticated rather than failing the request: the static admin token, checked
+            # after this, must keep working while SSO is down.
+            _log.warning("bearer verification unavailable (%s: %s)", type(exc).__name__, exc)
     return None
 
 
 async def _resolve(request) -> Principal | None:
     """Resolve the caller from the session cookie (browser) or the bearer header (CLI). JWKS
     verification can do a one-time network fetch, so it runs in a thread to keep the loop free.
-    NOTE: an opaque static admin token presented as a bearer simply fails JWT verification here
-    (→ None); require_admin then accepts it separately as the break-glass credential."""
+    NOTE: an opaque static admin token presented as a bearer isn't JWT-shaped, so it's never
+    verified here (→ None); require_admin then accepts it separately as the break-glass
+    credential. An unreachable IdP also resolves to None, never a failed request."""
     hdr = request.headers.get("authorization", "")
     bearer = hdr[7:].strip() if hdr[:7].lower() == "bearer " else None
     session = request.cookies.get(SESSION_COOKIE)

@@ -41,8 +41,9 @@ as a local, in-boundary provider. Part of the
 
 - **GPU host (Linux + NVIDIA)** for real inference — vLLM is CUDA-based. The `mock` backend
   runs the whole control plane anywhere (macOS included) for development and CI. Apple
-  Silicon has two native GPU-accelerated backends of its own — see
-  [docs/configuration.md](docs/configuration.md).
+  Silicon has two native GPU-accelerated backends of its own, and llama.cpp (GGUF weights)
+  serves architectures the others don't support yet. A catalog entry can pick its own backend,
+  so one instance can mix them — see [docs/configuration.md](docs/configuration.md).
 
 ## Quickstart (GPU host)
 

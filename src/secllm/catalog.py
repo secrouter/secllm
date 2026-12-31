@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .config import BACKENDS
+
 _log = logging.getLogger("secllm.catalog")
 
 # Every field a catalog entry may set — used by validate() to reject unknown keys fail-loud
@@ -24,6 +26,7 @@ KNOWN_MODEL_KEYS = frozenset({
     "id", "name", "description", "hf_model", "origin", "size_class",
     "context_length", "vram_fraction", "vllm_args", "mlx_model",
     "tool_call_parser", "sampling_override", "revision",
+    "backend", "gguf_model", "gguf_file", "llamacpp_args", "reasoning_budget",
 })
 REQUIRED_MODEL_KEYS = ("id", "hf_model")
 # Canonical on-disk field order for a written entry (CRUD write-through) — deterministic
@@ -33,6 +36,7 @@ CANONICAL_MODEL_KEY_ORDER = (
     "id", "name", "description", "hf_model", "origin", "size_class",
     "context_length", "vram_fraction", "vllm_args", "mlx_model",
     "tool_call_parser", "sampling_override", "revision",
+    "backend", "gguf_model", "gguf_file", "llamacpp_args", "reasoning_budget",
 )
 
 
@@ -85,15 +89,50 @@ class Model:
     # download cache check (is_cached), and the backend launch command (vllm/metal --revision;
     # the mlx backend's CLI equivalent) — see backends/__init__.py and downloads.py.
     revision: str | None = None
+    # The backend that serves THIS model, overriding SECLLM_BACKEND — so one instance can serve
+    # one model through mlx and another through llama.cpp (e.g. an architecture only llama.cpp
+    # supports yet). Empty (the default) = the instance's SECLLM_BACKEND.
+    backend: str = ""
+    # GGUF weights for the llamacpp backend: the Hugging Face repo and the ONE file in it to
+    # serve. A GGUF repo usually holds every quantization of a model (often 100+ GB together),
+    # so the download fetches only gguf_file, pinned to ``revision`` like any other repo.
+    gguf_model: str = ""
+    gguf_file: str = ""
+    # Extra llama-server args for this model, after the backend's own (e.g. a smaller
+    # ["--ubatch-size", "128"] where a long context's compute buffer would not fit otherwise).
+    llamacpp_args: list[str] = field(default_factory=list)
+    # Most tokens the mlx backend lets a thinking model reason per reply before it closes the
+    # thinking block for it (with a short "answer now" note), so the model goes on to its answer
+    # or tool call. None (the default) = the backend's own default (8192); -1 = unlimited.
+    # llama.cpp has its own flag for this: put --reasoning-budget in llamacpp_args.
+    reasoning_budget: int | None = None
+
+    def effective_backend(self, default: str) -> str:
+        """The backend serving this model: its own ``backend`` when set, else ``default`` (the
+        instance's SECLLM_BACKEND). Every backend-dependent decision — the launch command, the
+        repo to download, the cache check — goes through this so they never disagree."""
+        return self.backend or default
 
     def repo_id(self, backend: str) -> str:
         """The actual Hugging Face repo id ``backend`` loads — ``mlx_model`` (falling back to
         ``hf_model`` if unset) for the MLX-weight backends (``mlx`` and ``metal`` — vLLM-Metal
-        loads the same pre-quantized MLX repos), ``hf_model`` for everything else. Single source
-        of truth for this fallback — :func:`backends.build_launch_command` and the download-cache
-        check (:mod:`secllm.downloads`) both need the EXACT same resolution, or a model could
-        show as "cached" for one and not the other."""
-        return (self.mlx_model or self.hf_model) if backend in ("mlx", "metal") else self.hf_model
+        loads the same pre-quantized MLX repos), ``gguf_model`` (same fallback) for ``llamacpp``,
+        ``hf_model`` for everything else. Single source of truth for this fallback —
+        :func:`backends.build_launch_command` and the download-cache check
+        (:mod:`secllm.downloads`) both need the EXACT same resolution, or a model could show as
+        "cached" for one and not the other."""
+        if backend in ("mlx", "metal"):
+            return self.mlx_model or self.hf_model
+        if backend == "llamacpp":
+            return self.gguf_model or self.hf_model
+        return self.hf_model
+
+    def download_patterns(self, backend: str) -> list[str] | None:
+        """The files of :meth:`repo_id` that ``backend`` needs — ``[gguf_file]`` for llamacpp
+        (never the whole multi-quant GGUF repo), ``None`` (the whole repo) for everything else."""
+        if backend == "llamacpp" and self.gguf_file:
+            return [self.gguf_file]
+        return None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -109,6 +148,11 @@ class Model:
             "tool_call_parser": self.tool_call_parser,
             "sampling_override": self.sampling_override,
             "revision": self.revision,
+            "backend": self.backend,
+            "gguf_model": self.gguf_model,
+            "gguf_file": self.gguf_file,
+            "llamacpp_args": self.llamacpp_args,
+            "reasoning_budget": self.reasoning_budget,
         }
 
 
@@ -174,6 +218,11 @@ class Catalog:
                 tool_call_parser=m.get("tool_call_parser", ""),
                 sampling_override=dict(m.get("sampling_override", {})),
                 revision=m.get("revision"),
+                backend=m.get("backend", ""),
+                gguf_model=m.get("gguf_model", ""),
+                gguf_file=m.get("gguf_file", ""),
+                llamacpp_args=list(m.get("llamacpp_args", [])),
+                reasoning_budget=m.get("reasoning_budget"),
             )
         return Catalog(models=models)
 
@@ -232,28 +281,52 @@ def validate(data: Any, *, backend: str | None = None) -> list[str]:
             if isinstance(cl, bool) or not isinstance(cl, int) or cl < 0:
                 errors.append(f"{label}: context_length must be a non-negative integer, got {cl!r}")
 
-        if "vllm_args" in entry:
-            args = entry["vllm_args"]
-            if not (isinstance(args, list) and all(isinstance(a, str) for a in args)):
-                errors.append(f"{label}: vllm_args must be a list of strings")
+        for list_key in ("vllm_args", "llamacpp_args"):
+            if list_key in entry:
+                args = entry[list_key]
+                if not (isinstance(args, list) and all(isinstance(a, str) for a in args)):
+                    errors.append(f"{label}: {list_key} must be a list of strings")
+
+        if entry.get("reasoning_budget") is not None:
+            rb = entry["reasoning_budget"]
+            if isinstance(rb, bool) or not isinstance(rb, int) or rb < -1:
+                errors.append(f"{label}: reasoning_budget must be an integer >= -1 (-1 = unlimited), "
+                              f"got {rb!r}")
 
         if "sampling_override" in entry and not isinstance(entry["sampling_override"], dict):
             errors.append(f"{label}: sampling_override must be an object")
 
         for str_key in ("name", "description", "origin", "size_class", "hf_model",
-                        "mlx_model", "tool_call_parser"):
+                        "mlx_model", "tool_call_parser", "backend", "gguf_model", "gguf_file"):
             if str_key in entry and not isinstance(entry[str_key], str):
                 errors.append(f"{label}: {str_key} must be a string")
 
         if "revision" in entry and entry["revision"] is not None and not isinstance(entry["revision"], str):
             errors.append(f"{label}: revision must be a string or null")
 
-        if backend in ("mlx", "metal") and not entry.get("mlx_model"):
+        own_backend = entry.get("backend") if isinstance(entry.get("backend"), str) else ""
+        if own_backend and own_backend not in BACKENDS:
+            errors.append(f"{label}: backend must be one of {sorted(BACKENDS)}, got {own_backend!r}")
+        gguf_file = entry.get("gguf_file") if isinstance(entry.get("gguf_file"), str) else ""
+        if gguf_file and (not gguf_file.endswith(".gguf") or gguf_file.startswith("/")
+                          or ".." in gguf_file.split("/")):
+            errors.append(f"{label}: gguf_file must be a relative .gguf path in the repo, got {gguf_file!r}")
+        # A model that pins itself to llama.cpp can't run without a GGUF file, so that's an
+        # error. Under an instance-wide SECLLM_BACKEND=llamacpp it's only a warning (the entry may
+        # be meant for other instances), like a missing mlx_model under the mlx backend.
+        if own_backend == "llamacpp" and not gguf_file:
+            errors.append(f"{label}: backend 'llamacpp' needs gguf_file (the .gguf to serve)")
+
+        effective = own_backend or backend
+        if effective in ("mlx", "metal") and not entry.get("mlx_model"):
             _log.warning(
                 "catalog: model %r has no mlx_model — the %s backend will fall back to "
                 "hf_model, which only works if that repo happens to already be MLX-format",
-                model_id, backend,
+                model_id, effective,
             )
+        if effective == "llamacpp" and not own_backend and not gguf_file:
+            _log.warning("catalog: model %r has no gguf_file — the llamacpp backend can't serve it",
+                         model_id)
 
     return errors
 
