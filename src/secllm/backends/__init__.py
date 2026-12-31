@@ -212,6 +212,8 @@ def build_launch_command(
             cmd += ["--revision", model.revision]
         if model.sampling_override:
             cmd += ["--sampling-defaults", json.dumps(model.sampling_override)]
+        if model.reasoning_budget is not None:
+            cmd += ["--reasoning-budget", str(model.reasoning_budget)]
         return cmd
     if backend == "metal":
         # vLLM's own OpenAI server, run from the external vllm-metal venv (separate 3.12

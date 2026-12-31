@@ -83,6 +83,21 @@ When the total exceeds Metal's working-set limit, llama-server logs `Insufficien
 warmup but still reports healthy, and requests then fail. After loading a new model, check its
 worker log (`<data_dir>/logs/<id>.log`) for that line.
 
+## Reasoning budget
+
+A thinking model can reason until it reaches its output cap and never answer. SecLLM ignores
+per-request controls such as `reasoning_effort`, so the cap is set per model:
+
+- **mlx:** after 8192 reasoning tokens in a reply, the server writes "Reasoning budget reached.
+  Answer now: call the next tool or give your result." and closes the model's thinking block. The
+  model then gives its answer or tool call. The note is part of `reasoning_content`. An entry's
+  `reasoning_budget` changes the limit (`-1` = unlimited). Usage reports the reasoning tokens in
+  `completion_tokens_details.reasoning_tokens`, and each worker-log line shows
+  `reasoning_tokens` and `reasoning_capped`.
+- **llamacpp:** llama-server's own flags do the same. Unset, reasoning is unlimited, e.g.
+  `"llamacpp_args": ["--ubatch-size", "128", "--reasoning-budget", "8192",
+  "--reasoning-budget-message", "Reasoning budget reached. Answer now: …"]`.
+
 The worker resolves the file in the Hugging Face cache, downloading it first when it isn't
 there. Fetch a large file ahead of time with the console's **Download** button, because a worker
 has `SECLLM_STARTUP_GRACE` to become healthy.

@@ -213,6 +213,13 @@ def test_build_launch_command_mlx_passes_revision_when_pinned():
     assert cmd[cmd.index("--revision") + 1] == "abc"
 
 
+def test_build_launch_command_mlx_passes_a_catalog_reasoning_budget_only_when_set():
+    cmd = build_launch_command(_cfg("mlx"), _model(reasoning_budget=4096), port=12000)
+    assert cmd[cmd.index("--reasoning-budget") + 1] == "4096"
+    # Unset: the mlx server's own default applies.
+    assert "--reasoning-budget" not in build_launch_command(_cfg("mlx"), _model(), port=12000)
+
+
 def test_build_launch_command_mlx_omits_revision_when_unpinned():
     cmd = build_launch_command(_cfg("mlx"), _model(revision=None), port=12000)
     assert "--revision" not in cmd

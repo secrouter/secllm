@@ -26,7 +26,7 @@ KNOWN_MODEL_KEYS = frozenset({
     "id", "name", "description", "hf_model", "origin", "size_class",
     "context_length", "vram_fraction", "vllm_args", "mlx_model",
     "tool_call_parser", "sampling_override", "revision",
-    "backend", "gguf_model", "gguf_file", "llamacpp_args",
+    "backend", "gguf_model", "gguf_file", "llamacpp_args", "reasoning_budget",
 })
 REQUIRED_MODEL_KEYS = ("id", "hf_model")
 # Canonical on-disk field order for a written entry (CRUD write-through) — deterministic
@@ -36,7 +36,7 @@ CANONICAL_MODEL_KEY_ORDER = (
     "id", "name", "description", "hf_model", "origin", "size_class",
     "context_length", "vram_fraction", "vllm_args", "mlx_model",
     "tool_call_parser", "sampling_override", "revision",
-    "backend", "gguf_model", "gguf_file", "llamacpp_args",
+    "backend", "gguf_model", "gguf_file", "llamacpp_args", "reasoning_budget",
 )
 
 
@@ -101,6 +101,11 @@ class Model:
     # Extra llama-server args for this model, after the backend's own (e.g. a smaller
     # ["--ubatch-size", "128"] where a long context's compute buffer would not fit otherwise).
     llamacpp_args: list[str] = field(default_factory=list)
+    # Most tokens the mlx backend lets a thinking model reason per reply before it closes the
+    # thinking block for it (with a short "answer now" note), so the model goes on to its answer
+    # or tool call. None (the default) = the backend's own default (8192); -1 = unlimited.
+    # llama.cpp has its own flag for this: put --reasoning-budget in llamacpp_args.
+    reasoning_budget: int | None = None
 
     def effective_backend(self, default: str) -> str:
         """The backend serving this model: its own ``backend`` when set, else ``default`` (the
@@ -147,6 +152,7 @@ class Model:
             "gguf_model": self.gguf_model,
             "gguf_file": self.gguf_file,
             "llamacpp_args": self.llamacpp_args,
+            "reasoning_budget": self.reasoning_budget,
         }
 
 
@@ -216,6 +222,7 @@ class Catalog:
                 gguf_model=m.get("gguf_model", ""),
                 gguf_file=m.get("gguf_file", ""),
                 llamacpp_args=list(m.get("llamacpp_args", [])),
+                reasoning_budget=m.get("reasoning_budget"),
             )
         return Catalog(models=models)
 
@@ -279,6 +286,12 @@ def validate(data: Any, *, backend: str | None = None) -> list[str]:
                 args = entry[list_key]
                 if not (isinstance(args, list) and all(isinstance(a, str) for a in args)):
                     errors.append(f"{label}: {list_key} must be a list of strings")
+
+        if entry.get("reasoning_budget") is not None:
+            rb = entry["reasoning_budget"]
+            if isinstance(rb, bool) or not isinstance(rb, int) or rb < -1:
+                errors.append(f"{label}: reasoning_budget must be an integer >= -1 (-1 = unlimited), "
+                              f"got {rb!r}")
 
         if "sampling_override" in entry and not isinstance(entry["sampling_override"], dict):
             errors.append(f"{label}: sampling_override must be an object")

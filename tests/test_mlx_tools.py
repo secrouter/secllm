@@ -174,6 +174,69 @@ def test_main_thread_runner_survives_a_failing_job():
     assert not t.is_alive(), "the submitter is released even when its job raises"
 
 
+class _BudgetTokenizer:
+    """Token ids: 1 = "</think>", 2 = "\\n\\n", 3 = "Stop."; encode maps text to those ids."""
+    has_thinking = True
+    think_end = "</think>"
+    _think_end_tokens = (1,)
+
+    @staticmethod
+    def encode(text, add_special_tokens=False):
+        return [2, 3] if text == "\n\nStop." else [9]
+
+
+def _forced_tokens(budget, tokens, steps):
+    """Run the budget's processor for ``steps`` steps on uniform logits; the argmax of each is the
+    token it forced, or None where it left the model free."""
+    import mlx.core as mx
+    out = []
+    for _ in range(steps):
+        logits = mx.zeros((1, 16))
+        got = budget.processor(mx.array(tokens), logits)
+        out.append(int(mx.argmax(got, axis=-1).item()) if bool(mx.isinf(got).any().item()) else None)
+    return out
+
+
+def test_reasoning_budget_closes_thinking_with_its_message_once_spent():
+    budget = mlx_server._ReasoningBudget(_BudgetTokenizer(), budget=3, message="Stop.")
+    for _ in range(2):
+        budget.observe(True)
+    assert _forced_tokens(budget, [5, 6], 1) == [None], "under budget: nothing forced"
+    budget.observe(True)  # the 3rd reasoning token spends it
+    assert budget.fired
+    assert _forced_tokens(budget, [5, 6, 7], 4) == [2, 3, 1, None]
+    budget.observe(False)
+    assert budget.reasoning_tokens == 3
+
+
+def test_reasoning_budget_forces_nothing_when_the_model_just_closed_thinking_itself():
+    budget = mlx_server._ReasoningBudget(_BudgetTokenizer(), budget=1, message="Stop.")
+    budget.observe(True)
+    assert _forced_tokens(budget, [5, 1], 2) == [None, None]  # last token is already </think>
+
+
+def test_reasoning_budget_minus_one_or_no_thinking_never_forces():
+    unlimited = mlx_server._ReasoningBudget(_BudgetTokenizer(), budget=-1, message="Stop.")
+    for _ in range(50):
+        unlimited.observe(True)
+    assert not unlimited.fired and unlimited.reasoning_tokens == 50
+    plain = _BudgetTokenizer()
+    plain.has_thinking = False
+    off = mlx_server._ReasoningBudget(plain, budget=1, message="Stop.")
+    off.observe(True)
+    assert not off.fired
+
+
+def test_generate_puts_extra_processors_after_the_penalties(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(mlx_server, "make_logits_processors", lambda **kw: ["penalty"])
+    monkeypatch.setattr(mlx_server, "stream_generate", lambda *a, **k: (seen.update(k), iter([]))[1])
+    list(mlx_server._generate(model=None, tokenizer=None, ids=[0], prompt_tokens=1,
+                              req={"repetition_penalty": 1.1}, max_context=0,
+                              extra_processors=["budget"]))
+    assert seen["logits_processors"] == ["penalty", "budget"]
+
+
 def _stream_once(monkeypatch, body: dict) -> list[dict]:
     """POST one streaming request to a real Handler on an ephemeral port; return the SSE chunks."""
     import threading
@@ -206,7 +269,8 @@ def _stream_once(monkeypatch, body: dict) -> list[dict]:
 def test_stream_reports_usage_when_include_usage_is_requested(monkeypatch):
     chunks = _stream_once(monkeypatch, {"stream_options": {"include_usage": True}})
     assert chunks[-1]["choices"] == []
-    assert chunks[-1]["usage"] == {"prompt_tokens": 7, "completion_tokens": 2, "total_tokens": 9}
+    assert chunks[-1]["usage"] == {"prompt_tokens": 7, "completion_tokens": 2, "total_tokens": 9,
+                                   "completion_tokens_details": {"reasoning_tokens": 0}}
     assert "".join(c["choices"][0]["delta"].get("content", "") for c in chunks if c["choices"]) == "hello"
 
 

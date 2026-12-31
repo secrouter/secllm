@@ -44,6 +44,7 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import mlx.core as mx
 from mlx_lm import load, stream_generate
 from mlx_lm.sample_utils import make_logits_processors, make_sampler
 
@@ -69,6 +70,13 @@ def _load_pinned(hf_model: str, revision: str | None):
 # Used when a request names no output cap. Sized for reasoning models: a 1024 default cut Flint off
 # mid-reasoning (finish=length, no reply, no tool call), which a coding agent sees as a silent turn.
 DEFAULT_MAX_TOKENS = 32768
+
+# Reasoning tokens a thinking model may spend per reply before the server closes the thinking
+# block for it (see _ReasoningBudget). Without a cap Flint reasoned until max_tokens (65,536 tokens,
+# all reasoning, no answer), and requests carry no control this server could honor instead.
+DEFAULT_REASONING_BUDGET = 8192
+DEFAULT_REASONING_BUDGET_MESSAGE = (
+    "Reasoning budget reached. Answer now: call the next tool or give your result.")
 
 
 def _fit_prompt_to_context(
@@ -203,6 +211,58 @@ class _OutputSplitter:
         return out
 
 
+class _ReasoningBudget:
+    """Caps the tokens a reply spends inside its thinking block — llama.cpp's
+    ``--reasoning-budget`` for this backend. The handler calls :meth:`observe` once per generated
+    token with whether the reply is still reasoning (the :class:`_OutputSplitter`'s state); once
+    ``budget`` reasoning tokens are spent, :meth:`processor` (a logits processor) forces
+    ``"\\n\\n" + message`` and then the model's own end-of-thinking marker, one token per step, and
+    the model goes on to its answer or tool call. The forced text is reasoning, so it lands in
+    ``reasoning_content``.
+
+    The processor runs a token ahead of the handler, so the cap can land a token or two late.
+    Before forcing, it checks whether the model has just closed its thinking block on its own; if
+    so, nothing is forced. ``reasoning_tokens`` counts every reasoning token, capped or not."""
+
+    def __init__(self, tokenizer, budget: int, message: str = DEFAULT_REASONING_BUDGET_MESSAGE):
+        end: tuple | list = ()
+        if getattr(tokenizer, "has_thinking", False):
+            # mlx_lm keeps the marker's token ids privately; encoding its text is the fallback.
+            end = (getattr(tokenizer, "_think_end_tokens", None)
+                   or tokenizer.encode(tokenizer.think_end, add_special_tokens=False))
+        self.end_ids = [int(t) for t in end]
+        self.budget = budget
+        self.enabled = budget >= 0 and bool(self.end_ids)
+        note = (tokenizer.encode("\n\n" + message, add_special_tokens=False)
+                if message and self.enabled else [])
+        self._forced = [int(t) for t in note] + self.end_ids
+        self.reasoning_tokens = 0
+        self.fired = False
+        self._queue: list[int] = []
+        self._checked = False
+
+    def observe(self, reasoning: bool) -> None:
+        if not reasoning:
+            return
+        self.reasoning_tokens += 1
+        if self.enabled and not self.fired and self.reasoning_tokens >= self.budget:
+            self.fired = True
+            self._queue = list(self._forced)
+
+    def processor(self, tokens, logits):
+        if not self._queue:
+            return logits  # the common path: no sync, no change
+        if not self._checked:
+            self._checked = True
+            n = len(self.end_ids)
+            if tokens.size >= n and [int(t) for t in tokens[-n:].tolist()] == self.end_ids:
+                self._queue = []  # it closed its thinking itself in the token we couldn't see yet
+                return logits
+        forced = self._queue.pop(0)
+        keep = mx.arange(logits.shape[-1]) == forced
+        return mx.where(keep, mx.zeros_like(logits), mx.full(logits.shape, -mx.inf, dtype=logits.dtype))
+
+
 def _parse_tool_calls(tokenizer, tool_texts: list[str], tools: list | None) -> list[dict]:
     """Parse raw tool-call bodies with the model's mlx_lm tool parser into OpenAI
     ``tool_calls``. A call the parser rejects (e.g. truncated mid-generation) is dropped and
@@ -226,7 +286,7 @@ def _parse_tool_calls(tokenizer, tool_texts: list[str], tools: list | None) -> l
 
 
 def _generate(model, tokenizer, ids: list[int], prompt_tokens: int, req: dict, max_context: int,
-              defaults: dict | None = None):
+              defaults: dict | None = None, extra_processors: list | None = None):
     """Runs stream_generate to completion, yielding (text_piece, prompt_tokens,
     completion_tokens_so_far) — one shared code path for both the streaming and non-streaming
     HTTP handlers below. Safe to call directly (no lock): the server itself is single-threaded
@@ -248,8 +308,11 @@ def _generate(model, tokenizer, ids: list[int], prompt_tokens: int, req: dict, m
             temp=float(params.get("temperature", 0.0)), top_p=float(params.get("top_p", 0.0)),
             top_k=int(params.get("top_k", 0)), min_p=float(params.get("min_p", 0.0)))
     penalties = {k: float(params[k]) for k in _PENALTY_KEYS if k in params}
-    if penalties:
-        kwargs["logits_processors"] = make_logits_processors(**penalties)
+    processors = list(make_logits_processors(**penalties)) if penalties else []
+    # Last, so a forced token (the reasoning budget) isn't then penalized away.
+    processors += list(extra_processors or [])
+    if processors:
+        kwargs["logits_processors"] = processors
     completion_tokens = 0
     for response in stream_generate(model, tokenizer, ids, **kwargs):
         # GenerationResponse already tracks both counts natively — no need to count ourselves.
@@ -258,8 +321,15 @@ def _generate(model, tokenizer, ids: list[int], prompt_tokens: int, req: dict, m
         yield response.text, prompt_tokens, completion_tokens, getattr(response, "finish_reason", None)
 
 
+def _usage(prompt_tokens: int, completion_tokens: int, budget: _ReasoningBudget) -> dict:
+    return {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+            "completion_tokens_details": {"reasoning_tokens": budget.reasoning_tokens}}
+
+
 def _log_turn(model_id: str, stream: bool, prompt_tokens: int, completion_tokens: int, finish: str,
-              chars: dict[str, int], calls: list[dict], splitter: "_OutputSplitter") -> None:
+              chars: dict[str, int], calls: list[dict], splitter: "_OutputSplitter",
+              budget: _ReasoningBudget) -> None:
     """One stderr line per request (the worker log) — counts and end state only, never content, so
     a turn that produced nothing visible (reasoning-only, a dropped tool call, a length cut) can be
     diagnosed without logging what the model said."""
@@ -267,7 +337,8 @@ def _log_turn(model_id: str, stream: bool, prompt_tokens: int, completion_tokens
         f"[secllm-mlx] model={model_id} stream={stream} prompt_tokens={prompt_tokens} "
         f"completion_tokens={completion_tokens} finish={finish} "
         f"reasoning_chars={chars.get('reasoning_content', 0)} content_chars={chars.get('content', 0)} "
-        f"tool_calls={len(calls)} tool_texts={len(splitter.tool_texts)} ended_in={splitter.state}",
+        f"tool_calls={len(calls)} tool_texts={len(splitter.tool_texts)} ended_in={splitter.state} "
+        f"reasoning_tokens={budget.reasoning_tokens} reasoning_capped={budget.fired}",
         file=sys.stderr, flush=True,
     )
 
@@ -303,7 +374,9 @@ class _MainThreadRunner:
 
 
 def _make_handler(model, tokenizer, model_id: str, max_context: int,
-                  sampling_defaults: dict | None = None, run_on_main=None):
+                  sampling_defaults: dict | None = None, run_on_main=None,
+                  reasoning_budget: int = DEFAULT_REASONING_BUDGET,
+                  reasoning_budget_message: str = DEFAULT_REASONING_BUDGET_MESSAGE):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_a):  # silence
             pass
@@ -356,6 +429,8 @@ def _make_handler(model, tokenizer, model_id: str, max_context: int,
                 return
             created = int(time.time())
             splitter = _OutputSplitter(tokenizer, ids, tools)
+            budget = _ReasoningBudget(tokenizer, reasoning_budget, reasoning_budget_message)
+            procs = [budget.processor]
 
             if req.get("stream"):
                 self.send_response(200)
@@ -377,11 +452,13 @@ def _make_handler(model, tokenizer, model_id: str, max_context: int,
                 completion_tokens = 0
                 try:
                     for text, _pt, completion_tokens, reason in _generate(
-                        model, tokenizer, ids, prompt_tokens, req, max_context, sampling_defaults
+                        model, tokenizer, ids, prompt_tokens, req, max_context, sampling_defaults,
+                        procs,
                     ):
                         for kind, piece in splitter.feed(text):
                             chars[kind] = chars.get(kind, 0) + len(piece)
                             sse({kind: piece})
+                        budget.observe(splitter.state == "reasoning")
                         finish = reason or finish
                     for kind, piece in splitter.feed("", final=True):
                         chars[kind] = chars.get(kind, 0) + len(piece)
@@ -392,7 +469,8 @@ def _make_handler(model, tokenizer, model_id: str, max_context: int,
                 if calls:
                     sse({"tool_calls": [{"index": i, **c} for i, c in enumerate(calls)]})
                     finish = "tool_calls"
-                _log_turn(model_id, True, prompt_tokens, completion_tokens, finish, chars, calls, splitter)
+                _log_turn(model_id, True, prompt_tokens, completion_tokens, finish, chars, calls, splitter,
+                          budget)
                 sse({}, finish=finish)
                 opts = req.get("stream_options")
                 if isinstance(opts, dict) and opts.get("include_usage"):
@@ -400,9 +478,7 @@ def _make_handler(model, tokenizer, model_id: str, max_context: int,
                     # SecRouter's per-user ledger and budgets read it (else streams count as 0).
                     usage = {"id": "mlx", "object": "chat.completion.chunk", "created": created,
                              "model": model_id, "choices": [],
-                             "usage": {"prompt_tokens": prompt_tokens,
-                                       "completion_tokens": completion_tokens,
-                                       "total_tokens": prompt_tokens + completion_tokens}}
+                             "usage": _usage(prompt_tokens, completion_tokens, budget)}
                     self.wfile.write(f"data: {json.dumps(usage)}\n\n".encode())
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
@@ -413,10 +489,11 @@ def _make_handler(model, tokenizer, model_id: str, max_context: int,
                 completion_tokens = 0
                 finish = "stop"
                 for text, prompt_tokens, completion_tokens, reason in _generate(
-                    model, tokenizer, ids, prompt_tokens, req, max_context, sampling_defaults
+                    model, tokenizer, ids, prompt_tokens, req, max_context, sampling_defaults, procs
                 ):
                     for kind, piece in splitter.feed(text):
                         parts[kind].append(piece)
+                    budget.observe(splitter.state == "reasoning")
                     finish = reason or finish
                 for kind, piece in splitter.feed("", final=True):
                     parts[kind].append(piece)
@@ -432,13 +509,11 @@ def _make_handler(model, tokenizer, model_id: str, max_context: int,
                 message["tool_calls"] = calls
                 finish = "tool_calls"
             _log_turn(model_id, False, prompt_tokens, completion_tokens, finish,
-                      {k: sum(len(p) for p in v) for k, v in parts.items()}, calls, splitter)
+                      {k: sum(len(p) for p in v) for k, v in parts.items()}, calls, splitter, budget)
             self._json(200, {
                 "id": "mlx", "object": "chat.completion", "created": created, "model": model_id,
                 "choices": [{"index": 0, "message": message, "finish_reason": finish}],
-                "usage": {"prompt_tokens": prompt_tokens,
-                          "completion_tokens": completion_tokens,
-                          "total_tokens": prompt_tokens + completion_tokens},
+                "usage": _usage(prompt_tokens, completion_tokens, budget),
             })
 
     return Handler
@@ -461,6 +536,12 @@ def main() -> None:
                      help="JSON object of default sampling params (temperature, top_p, top_k, "
                           "min_p, repetition_penalty, ...) applied when a request omits them — "
                           "the catalog's sampling_override.")
+    ap.add_argument("--reasoning-budget", type=int, default=DEFAULT_REASONING_BUDGET,
+                     help=f"most reasoning tokens per reply before the thinking block is closed "
+                          f"for the model (default {DEFAULT_REASONING_BUDGET}; -1 = unlimited) — "
+                          f"the catalog's reasoning_budget.")
+    ap.add_argument("--reasoning-budget-message", default=DEFAULT_REASONING_BUDGET_MESSAGE,
+                     help="note written before the end of thinking when the budget runs out.")
     args = ap.parse_args()
     sampling_defaults = json.loads(args.sampling_defaults) if args.sampling_defaults else {}
     # Blocking, on purpose — see module docstring: nothing listens until this returns, and every
@@ -470,7 +551,8 @@ def main() -> None:
     server = ThreadingHTTPServer(
         (args.host, args.port),
         _make_handler(model, tokenizer, args.model, args.max_context, sampling_defaults,
-                      run_on_main=runner.submit),
+                      run_on_main=runner.submit, reasoning_budget=args.reasoning_budget,
+                      reasoning_budget_message=args.reasoning_budget_message),
     )
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, name="http", daemon=True).start()

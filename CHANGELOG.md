@@ -17,6 +17,12 @@
     context's compute buffer fits. See [docs/configuration.md](docs/configuration.md).
 - **Per-model backend.** A catalog entry's `backend` overrides `SECLLM_BACKEND` for that model,
   so one instance can serve some models through mlx and others through llama.cpp.
+- **Reasoning budget on mlx.** A thinking model's reply may now spend at most 8192 reasoning
+  tokens. The server then adds a short "answer now" note, closes the thinking block, and the model
+  goes on to its answer or tool call. Previously Flint could reason until its output cap (65,536
+  tokens) with no answer. An entry's `reasoning_budget` sets the limit (`-1` = unlimited).
+  Responses report `completion_tokens_details.reasoning_tokens`. On llama.cpp, use
+  `--reasoning-budget` in `llamacpp_args`. See [docs/configuration.md](docs/configuration.md).
 
 ### Compliance
 - **Admin-plane audit log.** Every admin-plane mutation (`model.load`, `model.unload`,
