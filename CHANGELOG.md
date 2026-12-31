@@ -24,6 +24,14 @@
   Responses report `completion_tokens_details.reasoning_tokens`. On llama.cpp, use
   `--reasoning-budget` in `llamacpp_args`. See [docs/configuration.md](docs/configuration.md).
 
+### Fixes
+- **Bearer requests no longer fail when the IdP is unreachable.** Cloudflare in front of SecSSO
+  answers Python's default user agent with 403. Because every bearer was checked against SSO
+  first, every request carrying one, the admin API included, failed with a 500. SecLLM now:
+  - sends its own `User-Agent` to the IdP (discovery, JWKS, code exchange);
+  - verifies only JWT-shaped bearers, so the static admin token and API keys never reach the IdP;
+  - treats an IdP it can't reach as "not signed in" (logged), so the admin token still works.
+
 ### Compliance
 - **Admin-plane audit log.** Every admin-plane mutation (`model.load`, `model.unload`,
   `model.reload`, `model.download` started/completed/failed) and every rejected admin
